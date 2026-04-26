@@ -210,6 +210,43 @@ def _get_text_config(config):
     return config
 
 
+def _map_moe_expert_name(name: str, weight_name: str, param_name: str) -> str | None:
+    """Map a source-checkpoint expert weight name to vLLM's stacked-MoE
+    parameter name.
+
+    The expert-weight iterator can emit names in three forms:
+
+    1. Dotted-suffix form (2D quantized checkpoints), e.g.
+       ``experts.0.down_proj.weight_scale``. The trailing-dot
+       ``weight_name`` matches as a substring.
+    2. Underscore-suffix form (compressed-tensors pack-quantized
+       checkpoints whose 3D-fused expert tensors are exploded by the
+       built-in ``_weight_iterator``), e.g.
+       ``experts.0.down_proj_packed`` or ``experts.0.gate_proj_scale``.
+       Names of this form do not contain the dotted ``weight_name`` and
+       do not end with ``weight_name_base``.
+    3. Bare form (no suffix), e.g. ``experts.0.down_proj``, where the
+       name ends with ``weight_name_base``.
+
+    Branch order matters: the dotted-suffix check has to come first
+    (its substring would also true-positive on the underscore form);
+    the underscore check has to come second (``endswith`` would also
+    match those names); the bare check is the fall-through.
+
+    Returns the mapped parameter name, or ``None`` if ``name`` matches
+    none of the three forms.
+    """
+    weight_name_base = weight_name.rstrip(".")
+    weight_name_us = weight_name_base + "_"
+    if weight_name in name:
+        return name.replace(weight_name, param_name)
+    if weight_name_us in name:
+        return name.replace(weight_name_us, param_name.rstrip("_") + "_weight_")
+    if name.endswith(weight_name_base):
+        return name.replace(weight_name_base, param_name.rstrip("_") + "_weight")
+    return None
+
+
 class Gemma4MLP(nn.Module):
     def __init__(
         self,
@@ -1450,20 +1487,12 @@ class Gemma4Model(nn.Module, EagleModelMixin):
                     expert_id,
                     shard_id,
                 ) in expert_params_mapping:
-                    # Match both:
-                    #  - Bare weights: "experts.0.down_proj" (from 3D explosion)
-                    #  - With suffix: "experts.0.down_proj.weight_scale" (2D quantized)
-                    # weight_name has trailing dot, so check with and without it
-                    weight_name_base = weight_name.rstrip(".")
-                    if weight_name in name:
-                        # Has suffix (e.g., .weight_scale)
-                        moe_name = name.replace(weight_name, param_name)
-                    elif name.endswith(weight_name_base):
-                        # Bare weight (no suffix)
-                        moe_name = name.replace(
-                            weight_name_base, param_name.rstrip("_") + "_weight"
-                        )
-                    else:
+                    # Match three forms emitted by the expert-weight
+                    # iterator (dotted-suffix, underscore-suffix, bare).
+                    # See _map_moe_expert_name for details and branch
+                    # ordering.
+                    moe_name = _map_moe_expert_name(name, weight_name, param_name)
+                    if moe_name is None:
                         continue
                     if moe_name not in params_dict:
                         continue
